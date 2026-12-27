@@ -47,7 +47,7 @@ export function startMockGateway(routes: MockRoute[]): Promise<MockGateway> {
 			});
 			const route = routes[Math.min(state.requests.length - 1, routes.length - 1)];
 			if (route.status !== undefined && route.status !== 200) {
-				res.writeHead(route.status, { "Content-Type": "application/json" });
+				res.writeHead(route.status, { "Content-Type": "application/json", ...(route.responseHeaders ?? {}) });
 				res.end(route.body ?? "");
 				return;
 			}
