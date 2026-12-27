@@ -1,50 +1,73 @@
 /**
- * OpenCode Console free-model client, extracted 2026-10-23 from the live
- * integration inside the Raushan NEO agent, where it was verified end-to-end
- * against the REAL gateway (not mocks) on 2026-10-22:
+ * OpenCode Console client.
  *
- *   POST https://opencode.ai/inference/openai/v1/chat/completions
- *
- * The live-verified request contract (all probes the same day):
- * - User-Agent: `opencode/latest/<dotted semver >= 1.18.0>/<client>` — the
- *   gateway's own documented grammar, free-form client slot (honest
- *   attribution; `neo`, `xyz`, … all pass). A lower version →
- *   426 UpgradeRequired; absent / non-dotted / OpenAI-SDK UA →
- *   403 FreeTierError.
- * - Four session headers (x-opencode-session, x-opencode-session-id,
- *   x-session-id, x-session-affinity) all set to ONE minted `ses_` id
- *   (`ses_<12hex><14base62>`, OpenCode's Identifier.descending law);
- *   malformed ids (UUIDs, wrong lengths) → 403 FreeTierError.
- * - Body: `stream: true`; agent-shaped requests — the tool list must include
- *   a tool named `read`. With a `read` tool present the system prompt is
- *   irrelevant (any system prompt passes); with no tools at all → 403
- *   FreeTierError. (The tool-less path used by OpenCode's own client relies
- *   on an OpenCode-owned prompt fingerprint that is deliberately NOT
- *   embedded here, for license reasons.)
- * - No Authorization header: anonymous requests answer with 200 and produce
- *   real streamed text. An attached invalid/dead credential is rejected
- *   upstream with 401 — keyless is the verified path.
- * - Verified free models (individually, real responses): glm-5.3-flash-free,
- *   deepseek-v4.1-flash-free. Other `-free` ids share the verified shape but
- *   were not probed one by one.
- *
- * Restrictions honoured: nothing here fabricates tokens, forges identity, or
- * bypasses a credential wall — the gate is a shape check and the module
- * complies with the shape openly.
+ * Supports two clean modes:
+ * - Keyless mode (default, no `apiKey`): targets free-tier models, sends no
+ *   Authorization header, declares OpenCode v2 UA + `x-opencode-client` +
+ *   four pinned `ses_...` session headers, always streams, requires a real
+ *   `read` tool. (Note: OpenCode restricts free models to the official client
+ *   and may reject Node.js/datacenter traffic with 403.)
+ * - Authenticated mode (`apiKey` provided): official OpenCode Console / Go
+ *   API access with `Authorization: Bearer <apiKey>`. Allows paid/Go models
+ *   and tool-less requests.
  */
-import { buildOpenCodeUserAgent } from "./identity.js";
+import { buildOpenCodeUserAgent, sanitizeOpenCodeClientSlug } from "./identity.js";
 import { getOpenCodeSessionId } from "./session.js";
 import { SseParser } from "./stream.js";
-import { classifyGatewayError, isFreeOpenCodeModelId, OpenCodeFreeError } from "./errors.js";
+import {
+	classifyGatewayError,
+	isFreeOpenCodeModelId,
+	OpenCodeFreeError,
+	type OpenCodeErrorCode,
+} from "./errors.js";
 import type { ChatMessage, ChatRequest, ChatResult, ClientOptions, StreamEvent, ToolCall } from "./types.js";
 
 const DEFAULT_BASE_URL = "https://opencode.ai/inference/openai/v1";
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const NON_RETRYABLE_ERROR_CODES = new Set<OpenCodeErrorCode>([
+	"free_usage_exceeded",
+	"ip_blocked",
+	"free_tier_rejected",
+	"upgrade_required",
+	"invalid_credential",
+	"expired_credential",
+	"invalid_request",
+]);
 const DEFAULT_MAX_ATTEMPTS = 5;
 const DEFAULT_BACKOFF_MS = 1200;
 const DEFAULT_TIMEOUT_MS = 120_000;
+const MAX_RETRY_AFTER_MS = 15_000;
 
-const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+	if (ms <= 0) return Promise.resolve();
+	if (signal?.aborted) return Promise.reject(signal.reason ?? new Error("Aborted"));
+	return new Promise<void>((resolve, reject) => {
+		const onAbort = () => {
+			clearTimeout(timer);
+			reject(signal?.reason ?? new Error("Aborted"));
+		};
+		const timer = setTimeout(() => {
+			signal?.removeEventListener("abort", onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener("abort", onAbort, { once: true });
+	});
+}
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+	if (!header) return undefined;
+	const trimmed = header.trim();
+	if (/^\d+(\.\d+)?$/.test(trimmed)) {
+		const ms = Math.round(Number(trimmed) * 1000);
+		return Number.isFinite(ms) && ms >= 0 ? Math.min(ms, MAX_RETRY_AFTER_MS) : undefined;
+	}
+	const dateMs = Date.parse(trimmed);
+	if (Number.isFinite(dateMs)) {
+		const delta = dateMs - Date.now();
+		return delta > 0 ? Math.min(delta, MAX_RETRY_AFTER_MS) : 0;
+	}
+	return undefined;
+}
 
 function combineSignals(
 	timeoutMs: number | undefined,
@@ -53,13 +76,21 @@ function combineSignals(
 	if (timeoutMs === undefined) return signal;
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
 	if (!signal) return timeoutSignal;
+	if (signal.aborted) return signal;
 	if (typeof AbortSignal.any === "function") return AbortSignal.any([signal, timeoutSignal]);
-	// Node < 20 fallback: manual listener wiring
 	const controller = new AbortController();
-	const onAbort = () => controller.abort(signal.reason);
-	signal.addEventListener("abort", onAbort, { once: true });
-	// AbortSignal.timeout exists on every supported runtime; no extra guard needed.
-	timeoutSignal.addEventListener("abort", () => controller.abort(timeoutSignal.reason), { once: true });
+	const onSignalAbort = () => controller.abort(signal.reason);
+	const onTimeoutAbort = () => controller.abort(timeoutSignal.reason);
+	signal.addEventListener("abort", onSignalAbort, { once: true });
+	timeoutSignal.addEventListener("abort", onTimeoutAbort, { once: true });
+	controller.signal.addEventListener(
+		"abort",
+		() => {
+			signal.removeEventListener("abort", onSignalAbort);
+			timeoutSignal.removeEventListener("abort", onTimeoutAbort);
+		},
+		{ once: true },
+	);
 	return controller.signal;
 }
 
@@ -74,19 +105,10 @@ export class Conversation {
 		this.sessionId = getOpenCodeSessionId(key);
 	}
 
-	/**
-	 * Stream one free-model chat turn. Yields text/reasoning deltas, complete
-	 * tool calls, and a terminal `done` event. Throws OpenCodeFreeError on
-	 * gateway rejection (see errors.ts for the taxonomy).
-	 */
 	stream(request: ChatRequest): AsyncGenerator<StreamEvent, void, unknown> {
 		return this.host._execute(request, this.sessionId);
 	}
 
-	/**
-	 * Non-callback convenience: consumes the whole stream and returns the
-	 * accumulated text, reasoning, tool calls, finish reason and usage.
-	 */
 	async chat(request: ChatRequest): Promise<ChatResult> {
 		const text: string[] = [];
 		const reasoning: string[] = [];
@@ -122,7 +144,11 @@ export class Conversation {
 
 export class OpenCodeFreeClient {
 	readonly #clientLabel: string;
+	readonly #clientSlug: string;
 	readonly #offeredVersion: string | undefined;
+	readonly #apiKey: string | undefined;
+	readonly #skipFreeModelCheck: boolean;
+	#extraFreeModelIds: Set<string> | undefined;
 	readonly #baseUrl: string;
 	readonly #fetchImpl: typeof fetch;
 	readonly #maxAttempts: number;
@@ -130,24 +156,35 @@ export class OpenCodeFreeClient {
 
 	constructor(options: ClientOptions = {}) {
 		this.#clientLabel = options.client?.trim() || "opencode-free";
+		this.#clientSlug = sanitizeOpenCodeClientSlug(this.#clientLabel);
 		this.#offeredVersion = options.clientVersion?.trim() || undefined;
+		this.#apiKey = options.apiKey?.trim() || undefined;
+		this.#skipFreeModelCheck = options.skipFreeModelCheck ?? false;
+		this.#extraFreeModelIds = options.extraFreeModelIds
+			? new Set(options.extraFreeModelIds)
+			: undefined;
 		this.#baseUrl = (options.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
-		this.#fetchImpl = options.fetchImpl ?? ((...args) => globalThis.fetch(...(args as Parameters<typeof fetch>)));
+		this.#fetchImpl =
+			options.fetchImpl ?? ((...args) => globalThis.fetch(...(args as Parameters<typeof fetch>)));
 		this.#maxAttempts = Math.max(1, options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS);
 		this.#backoffMs = Math.max(0, options.retryBackoffMs ?? DEFAULT_BACKOFF_MS);
 	}
 
-	/** Full URL of the chat-completions endpoint (for diagnostics/tests). */
 	get endpoint(): string {
 		return `${this.#baseUrl}/chat/completions`;
 	}
 
-	/** A conversation bound to one stable minted Console session id. */
+	get authenticated(): boolean {
+		return this.#apiKey !== undefined;
+	}
+
+	/** Update the set of catalog-verified free model IDs (e.g. after refresh). */
+	setExtraFreeModelIds(ids: Iterable<string>): void {
+		this.#extraFreeModelIds = new Set(ids);
+	}
+
 	conversation(key?: string): Conversation {
-		if (key !== undefined) {
-			return new Conversation(this, key);
-		}
-		return new Conversation(this, undefined);
+		return new Conversation(this, key);
 	}
 
 	/** @internal Shared execution used by Conversation. */
@@ -161,48 +198,81 @@ export class OpenCodeFreeClient {
 			"Content-Type": "application/json",
 			Accept: "application/json",
 			"User-Agent": buildOpenCodeUserAgent(this.#clientLabel, this.#offeredVersion),
+			"x-opencode-client": this.#clientSlug,
 		};
-		for (const name of ["x-opencode-session", "x-opencode-session-id", "x-session-id", "x-session-affinity"]) {
+		for (const name of [
+			"x-opencode-session",
+			"x-opencode-session-id",
+			"x-session-id",
+			"x-session-affinity",
+		]) {
 			headers[name] = sessionId;
+		}
+		if (this.#apiKey) {
+			headers.Authorization = `Bearer ${this.#apiKey}`;
 		}
 
 		const messages: ChatMessage[] = [];
 		if (request.system !== undefined) messages.push({ role: "system", content: request.system });
 		messages.push(...request.messages);
 
-		const body = { model: request.model, messages, stream: true, tools: request.tools };
+		const body: Record<string, unknown> = {
+			model: request.model,
+			messages,
+			stream: true,
+		};
+		if (request.tools !== undefined && request.tools.length > 0) {
+			body.tools = request.tools;
+		}
+		if (request.temperature !== undefined) body.temperature = request.temperature;
+		if (request.top_p !== undefined) body.top_p = request.top_p;
+		if (request.max_tokens !== undefined) body.max_tokens = request.max_tokens;
+		if (request.max_completion_tokens !== undefined) {
+			body.max_completion_tokens = request.max_completion_tokens;
+		}
+		if (request.stop !== undefined) body.stop = request.stop;
+		if (request.tool_choice !== undefined) body.tool_choice = request.tool_choice;
+		if (request.reasoning_effort !== undefined) body.reasoning_effort = request.reasoning_effort;
+		if (request.presence_penalty !== undefined) body.presence_penalty = request.presence_penalty;
+		if (request.frequency_penalty !== undefined) body.frequency_penalty = request.frequency_penalty;
+		if (request.response_format !== undefined) body.response_format = request.response_format;
+		if (request.stream_options !== undefined) body.stream_options = request.stream_options;
+
 		const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		const signal = combineSignals(timeoutMs, request.signal);
 
 		const res = await this.#requestWithRetries(headers, body, signal);
-		// At this point the gateway accepted the request (HTTP 200). Mid-stream
-		// retries are forbidden — they would duplicate already-yielded content.
 		yield* this.#streamResponse(res);
 	}
 
 	#validate(request: ChatRequest): void {
 		if (!request.model) {
-			throw new OpenCodeFreeError("invalid_request", "`model` is required (free ids end in `-free`).");
+			throw new OpenCodeFreeError("invalid_request", "`model` is required.");
 		}
-		if (!isFreeOpenCodeModelId(request.model)) {
+		if (
+			!this.#apiKey &&
+			!this.#skipFreeModelCheck &&
+			!isFreeOpenCodeModelId(request.model, this.#extraFreeModelIds)
+		) {
 			throw new OpenCodeFreeError(
 				"invalid_request",
-				`\`${request.model}\` is not a free model id. This module targets OpenCode free models, whose ids end in \`-free\` ` +
-					"(live-verified: glm-5.3-flash-free, deepseek-v4.1-flash-free). Paid models require a Console API key, " +
-					"which this module deliberately does not attach.",
+				`\`${request.model}\` is not recognized as a free model id. Free models typically end in \`-free\` or appear in the live catalog (e.g. \`deepseek-v4.1-flash-free\`, \`big-pickle\`, \`hy4-flash-free\`). ` +
+					"Paid models require OPENCODE_API_KEY.",
 			);
 		}
 		if (!Array.isArray(request.messages)) {
 			throw new OpenCodeFreeError("invalid_request", "`messages` must be an array.");
 		}
-		const tools = request.tools ?? [];
-		const hasReadTool = tools.some((t) => t?.type === "function" && t.function?.name === "read");
-		if (!hasReadTool) {
-			throw new OpenCodeFreeError(
-				"invalid_request",
-				"The free-tier gate requires agent-shaped requests: `tools` must include at least one tool named `read` (your agent's real file-reading tool with its real schema). " +
-					"With no tools the gateway answers 403 FreeTierError. This module deliberately does not forge a placeholder tool and does not embed OpenCode's own prompt fingerprint.",
-			);
+		if (!this.#apiKey) {
+			const tools = request.tools ?? [];
+			const hasReadTool = tools.some((t) => t?.type === "function" && t.function?.name === "read");
+			if (!hasReadTool) {
+				throw new OpenCodeFreeError(
+					"invalid_request",
+					"The keyless free-tier gate requires agent-shaped requests: `tools` must include at least one real tool named `read` (or enable read_file aliasing in server.mjs when your agent supplies `read_file`). " +
+						"For tool-less/standard requests, set OPENCODE_API_KEY (Console or OpenCode Go). This module deliberately does not forge placeholder tools or embed OpenCode's prompt fingerprint.",
+				);
+			}
 		}
 	}
 
@@ -211,7 +281,10 @@ export class OpenCodeFreeClient {
 		body: unknown,
 		signal: AbortSignal | undefined,
 	): Promise<Response> {
-		let lastError: unknown = new OpenCodeFreeError("gateway_error", "request failed with no attempts recorded");
+		let lastError: unknown = new OpenCodeFreeError(
+			"gateway_error",
+			"request failed with no attempts recorded",
+		);
 		for (let attempt = 1; attempt <= this.#maxAttempts; attempt++) {
 			try {
 				const res = await this.#fetchImpl(this.endpoint, {
@@ -222,19 +295,24 @@ export class OpenCodeFreeClient {
 				});
 				if (res.ok) return res;
 				const text = await res.text();
-				if (RETRYABLE_STATUS.has(res.status) && attempt < this.#maxAttempts) {
-					lastError = classifyGatewayError(res.status, text);
-					await sleep(this.#backoffMs * attempt);
+				const classified = classifyGatewayError(res.status, text);
+				if (
+					RETRYABLE_STATUS.has(res.status) &&
+					!NON_RETRYABLE_ERROR_CODES.has(classified.code) &&
+					attempt < this.#maxAttempts
+				) {
+					lastError = classified;
+					const retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+					await sleep(retryAfterMs ?? this.#backoffMs * attempt, signal);
 					continue;
 				}
-				throw classifyGatewayError(res.status, text);
+				throw classified;
 			} catch (error) {
 				if (error instanceof OpenCodeFreeError) throw error;
 				if (signal?.aborted) throw error;
-				// network-level failure (connection refused, timeout, reset)
 				lastError = error;
 				if (attempt < this.#maxAttempts) {
-					await sleep(this.#backoffMs * attempt);
+					await sleep(this.#backoffMs * attempt, signal);
 					continue;
 				}
 			}
@@ -251,6 +329,7 @@ export class OpenCodeFreeClient {
 		let finishReason: string | null = null;
 		let usage: ChatResult["usage"] | undefined;
 		let inStreamError: OpenCodeFreeError | undefined;
+		let streamDone = false;
 
 		const parser = new SseParser({
 			onText: (delta) => events.push({ type: "text", delta }),
@@ -274,14 +353,16 @@ export class OpenCodeFreeClient {
 		try {
 			for (;;) {
 				const { done, value } = await reader.read();
-				if (done) break;
+				if (done) {
+					streamDone = true;
+					break;
+				}
 				events.length = 0;
 				inStreamError = undefined;
 				parser.feed(decoder.decode(value, { stream: true }));
 				if (inStreamError) throw inStreamError;
 				for (const event of events) yield event;
 			}
-			// flush the decoder tail and any buffered final line
 			events.length = 0;
 			inStreamError = undefined;
 			const tail = decoder.decode();
@@ -291,6 +372,9 @@ export class OpenCodeFreeClient {
 			for (const event of events) yield event;
 			yield { type: "done", finishReason, ...(usage !== undefined ? { usage } : {}) };
 		} finally {
+			if (!streamDone) {
+				await reader.cancel().catch(() => {});
+			}
 			reader.releaseLock();
 		}
 	}
