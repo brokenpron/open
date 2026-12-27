@@ -1,7 +1,7 @@
 {
   "name": "opencode-free",
-  "version": "0.1.0",
-  "description": "Standalone client for OpenCode Console free models — keyless, zero runtime dependencies. Unofficial; not affiliated with OpenCode.",
+  "version": "0.2.0",
+  "description": "Standalone OpenAI-compatible proxy & client for OpenCode Console models (keyless free-tier shape or authenticated Console/Go API key). Zero runtime dependencies. Unofficial; not affiliated with OpenCode.",
   "license": "MIT",
   "type": "module",
   "main": "./dist/index.js",
@@ -14,16 +14,18 @@
   },
   "files": [
     "dist",
+    "server.mjs",
     "README.md",
     "LICENSE"
   ],
   "sideEffects": false,
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pretest": "npm run build",
     "test": "node --test --import tsx test/*.test.ts",
     "start": "node server.mjs",
     "test:live": "OPENCODE_FREE_LIVE=1 node --import tsx --test test/live.test.ts"
@@ -34,8 +36,11 @@
     "llm",
     "chat",
     "streaming",
-    "coding-agent",
-    "cli"
+    "proxy",
+    "openai-compatible",
+    "9router",
+    "hermes",
+    "coding-agent"
   ],
   "devDependencies": {
     "@types/node": "^26.6.5",
