@@ -1,859 +1,691 @@
-import http from "node:http";
-import crypto from "node:crypto";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
-import path from "node:path";
-import { pathToFileURL } from "node:url";
+#!/usr/bin/env node
+/**
+ * OpenAI-compatible HTTP proxy for Railway -> 9router -> Hermes Agent.
+ *
+ * Endpoints:
+ *   GET  /                      -> service info
+ *   GET  /health                -> Railway healthcheck (public, no secrets)
+ *   GET  /v1/models  (/models)  -> live catalog from models.opencode.ai/api.json
+ *   POST /v1/chat/completions   -> OpenAI Chat Completions (stream & non-stream)
+ *        (/chat/completions)
+ */
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { existsSync } from "node:fs";
+import { createServer } from "node:http";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
-const PORT = Number(process.env.PORT || 8080);
-const PROXY_API_KEY = (process.env.PROXY_API_KEY || "").trim();
-const MODELS = (process.env.MODELS?.trim() || "glm-5.3-flash-free,deepseek-v4.1-flash-free")
-  .split(",")
-  .map((m) => m.trim())
-  .filter(Boolean);
-const CLIENT_NAME = process.env.OPENCODE_CLIENT || "opencode-free-proxy";
-const CLIENT_VERSION = process.env.OPENCODE_CLIENT_VERSION || "1.0.0";
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const distEntry = join(__dirname, "dist", "index.js");
 
-if (!PROXY_API_KEY) {
-  console.error("ERROR: Set PROXY_API_KEY in Railway Variables before starting.");
-  process.exit(1);
+if (!existsSync(distEntry)) {
+	console.error("ERROR: dist/index.js not found. Run `npm run build` before `npm start`.");
+	process.exit(1);
 }
 
-async function loadModule() {
-  const candidates = [];
-  try {
-    const pkg = JSON.parse(readFileSync("./package.json", "utf8"));
-    if (typeof pkg.main === "string") candidates.push(pkg.main);
-  } catch {
-    // ignore unreadable package.json
-  }
-  candidates.push("./dist/index.js", "./dist/src/index.js");
+const {
+	createOpenCodeFree,
+	OpenCodeCatalog,
+	OpenCodeFreeError,
+	errorCodeToHttpStatus,
+	getOpenCodeClientVersion,
+	OPENCODE_CATALOG_URL,
+} = await import(pathToFileURL(distEntry).href);
 
-  for (const rel of candidates) {
-    const full = path.resolve(rel);
-    if (existsSync(full)) {
-      const mod = await import(pathToFileURL(full).href);
-      const createOpenCodeFree = mod.createOpenCodeFree ?? mod.default?.createOpenCodeFree;
-      const buildOpenCodeUserAgent =
-        mod.buildOpenCodeUserAgent ?? mod.default?.buildOpenCodeUserAgent;
-      if (typeof createOpenCodeFree === "function") {
-        return { createOpenCodeFree, buildOpenCodeUserAgent };
-      }
-    }
-  }
+const CORS_HEADERS = {
+	"Access-Control-Allow-Origin": "*",
+	"Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+	"Access-Control-Allow-Headers":
+		"Authorization, Content-Type, X-Api-Key, X-OpenCode-Session, X-OpenCode-Session-Id, X-Session-Id, X-Session-Affinity, X-Conversation-Id",
+};
 
-  const distContents = existsSync("./dist")
-    ? readdirSync("./dist").join(", ")
-    : "(dist folder missing)";
-  throw new Error(
-    `Could not find createOpenCodeFree in build output. Run "npm run build" first. dist/: ${distContents}`
-  );
+const DEFAULT_PORT = 8080;
+const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
+const SESSION_HEADERS = [
+	"x-opencode-session",
+	"x-opencode-session-id",
+	"x-session-id",
+	"x-session-affinity",
+	"x-conversation-id",
+];
+
+function parsePositiveInt(value, fallback) {
+	if (value === undefined || value === null || value === "") return fallback;
+	const n = Number.parseInt(String(value), 10);
+	return Number.isFinite(n) && n >= 0 ? n : fallback;
 }
 
-const { createOpenCodeFree, buildOpenCodeUserAgent } = await loadModule();
-
-const opencode = createOpenCodeFree({
-  client: CLIENT_NAME,
-  clientVersion: CLIENT_VERSION,
-});
-
-const USER_AGENT =
-  typeof buildOpenCodeUserAgent === "function"
-    ? buildOpenCodeUserAgent(CLIENT_NAME, CLIENT_VERSION)
-    : `opencode/latest/1.18.0/${CLIENT_NAME}`;
-
-function sha256(value) {
-  return crypto.createHash("sha256").update(value).digest();
+function sendJson(res, status, payload, extraHeaders = {}) {
+	if (res.writableEnded) return;
+	const body = JSON.stringify(payload);
+	res.writeHead(status, {
+		"Content-Type": "application/json; charset=utf-8",
+		"Content-Length": Buffer.byteLength(body),
+		...CORS_HEADERS,
+		...extraHeaders,
+	});
+	res.end(body);
 }
 
-function isAuthorized(req) {
-  const header = req.headers.authorization || "";
-  if (!header.startsWith("Bearer ")) return false;
-  const token = header.slice(7).trim();
-  return crypto.timingSafeEqual(sha256(token), sha256(PROXY_API_KEY));
+function extractIncomingApiKey(req) {
+	const auth = req.headers.authorization;
+	if (typeof auth === "string") {
+		const match = auth.match(/^Bearer\s+(.+)$/i);
+		if (match?.[1]) return match[1].trim();
+	}
+	const xApiKey = req.headers["x-api-key"];
+	if (typeof xApiKey === "string" && xApiKey.trim()) return xApiKey.trim();
+	return undefined;
 }
 
-function sendJson(res, status, payload) {
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Cache-Control": "no-store",
-  });
-  res.end(JSON.stringify(payload));
+function verifyProxyKey(provided, expected) {
+	if (!expected) return true;
+	if (!provided) return false;
+	const a = createHash("sha256").update(provided).digest();
+	const b = createHash("sha256").update(expected).digest();
+	return timingSafeEqual(a, b);
 }
 
-function escapeHtml(value) {
-  return String(value)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+function readJsonBody(req, maxBytes) {
+	return new Promise((resolvePromise, rejectPromise) => {
+		const chunks = [];
+		let total = 0;
+		let done = false;
+
+		req.on("data", (chunk) => {
+			if (done) return;
+			total += chunk.length;
+			if (total > maxBytes) {
+				done = true;
+				req.destroy();
+				rejectPromise({ status: 413, message: `Request body exceeds ${maxBytes} bytes.` });
+				return;
+			}
+			chunks.push(chunk);
+		});
+
+		req.on("end", () => {
+			if (done) return;
+			done = true;
+			const raw = Buffer.concat(chunks).toString("utf8");
+			if (!raw.trim()) {
+				rejectPromise({ status: 400, message: "Request body is empty." });
+				return;
+			}
+			try {
+				const parsed = JSON.parse(raw);
+				if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+					rejectPromise({ status: 400, message: "Request body must be a JSON object." });
+					return;
+				}
+				resolvePromise(parsed);
+			} catch {
+				rejectPromise({ status: 400, message: "Invalid JSON in request body." });
+			}
+		});
+
+		req.on("error", (err) => {
+			if (done) return;
+			done = true;
+			rejectPromise({ status: 400, message: `Failed to read request body: ${err.message}` });
+		});
+	});
 }
 
-function getRequestBaseUrl(req) {
-  const rawProto = String(req.headers["x-forwarded-proto"] || "http")
-    .split(",")[0]
-    .trim();
-  const proto = rawProto === "https" ? "https" : "http";
-  const host = String(req.headers.host || `localhost:${PORT}`);
-  return `${proto}://${host}/v1`;
+function normalizeModelId(raw) {
+	return raw.trim().replace(/^opencode\//i, "");
 }
 
-function getHealthPayload() {
-  return {
-    status: "ok",
-    service: "opencode-free-proxy",
-    moduleLoaded: true,
-    apiKeyConfigured: Boolean(PROXY_API_KEY),
-    models: MODELS,
-    toolAlias: "read_file <-> read (only when client sends real read_file)",
-    endpoint: opencode.endpoint,
-    userAgent: USER_AGENT,
-    nodeVersion: process.version,
-    port: PORT,
-    uptimeSeconds: Math.floor(process.uptime()),
-  };
+function extractTextFromContent(content) {
+	if (typeof content === "string") return content;
+	if (Array.isArray(content)) {
+		return content
+			.filter((part) => part && typeof part === "object" && part.type === "text" && typeof part.text === "string")
+			.map((part) => part.text)
+			.join("\n");
+	}
+	return "";
 }
 
-function renderDashboardHtml(baseUrl) {
-  const health = getHealthPayload();
-  const modelsBadges = health.models
-    .map((m) => `<span class="badge model">${escapeHtml(m)}</span>`)
-    .join("");
-  const safeBaseUrl = escapeHtml(baseUrl);
-  const safeEndpoint = escapeHtml(health.endpoint);
-  const safeUa = escapeHtml(health.userAgent);
-  const safeNode = escapeHtml(health.nodeVersion);
-  const safePort = escapeHtml(String(health.port));
-  const safeUptime = escapeHtml(String(health.uptimeSeconds));
-  const sampleCurl = escapeHtml(
-    `curl ${baseUrl}/models -H "Authorization: Bearer YOUR_PROXY_API_KEY"`
-  );
-
-  return `<!doctype html>
-<html lang="fa" dir="rtl">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>وضعیت سرور opencode-free</title>
-  <style>
-    :root {
-      color-scheme: dark;
-      --bg: #0b1020;
-      --card: #121a30;
-      --border: #243154;
-      --text: #e8eefc;
-      --muted: #98a8cc;
-      --ok: #22c55e;
-      --ok-bg: rgba(34, 197, 94, 0.12);
-      --err: #ef4444;
-      --err-bg: rgba(239, 68, 68, 0.12);
-      --accent: #3b82f6;
-      --accent-hover: #2563eb;
-      --code-bg: #0a0f1d;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      padding: 24px 16px 48px;
-      font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
-      background: radial-gradient(circle at top right, #172347 0%, var(--bg) 52%);
-      color: var(--text);
-      line-height: 1.6;
-    }
-    .wrap { max-width: 860px; margin: 0 auto; }
-    header {
-      display: flex;
-      flex-wrap: wrap;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      margin-bottom: 20px;
-    }
-    h1 { margin: 0; font-size: 1.45rem; font-weight: 700; }
-    .subtitle { margin: 4px 0 0; color: var(--muted); font-size: 0.92rem; }
-    .status-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      padding: 8px 14px;
-      border-radius: 999px;
-      font-size: 0.9rem;
-      font-weight: 600;
-      background: var(--ok-bg);
-      color: #86efac;
-      border: 1px solid rgba(34, 197, 94, 0.35);
-    }
-    .dot {
-      width: 9px;
-      height: 9px;
-      border-radius: 50%;
-      background: var(--ok);
-      box-shadow: 0 0 10px var(--ok);
-    }
-    .grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
-      gap: 12px;
-      margin-bottom: 16px;
-    }
-    .card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 16px 18px;
-      margin-bottom: 16px;
-    }
-    .grid .card { margin-bottom: 0; }
-    .label { color: var(--muted); font-size: 0.82rem; margin-bottom: 6px; }
-    .value { font-size: 1rem; font-weight: 700; word-break: break-all; }
-    .value.ok { color: #86efac; }
-    h2 { margin: 0 0 12px; font-size: 1.05rem; }
-    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-    .mono {
-      direction: ltr;
-      text-align: left;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.86rem;
-      background: var(--code-bg);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 12px;
-      color: #dbeafe;
-      overflow-x: auto;
-      flex: 1;
-      min-width: 220px;
-    }
-    button {
-      background: var(--accent);
-      color: #fff;
-      border: none;
-      border-radius: 10px;
-      padding: 10px 14px;
-      font-size: 0.88rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 0.15s;
-    }
-    button:hover { background: var(--accent-hover); }
-    button.secondary { background: #1f2b4d; border: 1px solid var(--border); }
-    button.secondary:hover { background: #293864; }
-    input[type="password"] {
-      direction: ltr;
-      text-align: left;
-      flex: 1;
-      min-width: 220px;
-      background: var(--code-bg);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 12px;
-      color: var(--text);
-      font-size: 0.9rem;
-    }
-    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
-    .badge {
-      direction: ltr;
-      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 0.82rem;
-      padding: 5px 10px;
-      border-radius: 8px;
-      background: #192442;
-      border: 1px solid var(--border);
-      color: #bfdbfe;
-    }
-    .meta {
-      display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-      gap: 10px;
-      margin-top: 12px;
-      font-size: 0.85rem;
-    }
-    .result {
-      margin-top: 12px;
-      padding: 12px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--code-bg);
-      font-size: 0.86rem;
-      white-space: pre-wrap;
-      word-break: break-word;
-      display: none;
-    }
-    .result.show { display: block; }
-    .result.ok {
-      border-color: rgba(34, 197, 94, 0.45);
-      background: var(--ok-bg);
-      color: #bbf7d0;
-    }
-    .result.err {
-      border-color: rgba(239, 68, 68, 0.45);
-      background: var(--err-bg);
-      color: #fecaca;
-    }
-    .note { color: var(--muted); font-size: 0.85rem; margin: 10px 0 0; }
-    .ltr { direction: ltr; unicode-bidi: embed; }
-  </style>
-</head>
-<body>
-  <div class="wrap">
-    <header>
-      <div>
-        <h1>سرور پروکسی <span class="ltr">opencode-free</span></h1>
-        <p class="subtitle">پل سازگار با OpenAI برای اتصال مدل‌های رایگان OpenCode به 9router و Hermes</p>
-      </div>
-      <div class="status-pill" id="overallPill">
-        <span class="dot"></span>
-        <span id="overallText">سرور آنلاین است</span>
-      </div>
-    </header>
-
-    <div class="grid">
-      <div class="card">
-        <div class="label">وضعیت ماژول</div>
-        <div class="value ok">لود شده ✓</div>
-      </div>
-      <div class="card">
-        <div class="label">کلید امنیتی (<span class="ltr">PROXY_API_KEY</span>)</div>
-        <div class="value ok">تنظیم شده ✓</div>
-      </div>
-      <div class="card">
-        <div class="label">نگاشت ابزار Hermes</div>
-        <div class="value ok ltr">read_file ↔ read ✓</div>
-      </div>
-      <div class="card">
-        <div class="label">آپتایم / پورت</div>
-        <div class="value ltr" id="uptimeVal">${safeUptime}s · :${safePort}</div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>اطلاعات اتصال برای <span class="ltr">9router</span></h2>
-      <div class="label">Base URL (در بخش OpenAI Compatible وارد کن)</div>
-      <div class="row">
-        <div class="mono" id="baseUrlText">${safeBaseUrl}</div>
-        <button type="button" id="copyBaseBtn">کپی Base URL</button>
-      </div>
-      <div class="meta">
-        <div>
-          <div class="label">نوع API</div>
-          <div class="badge">OpenAI Compatible (chat)</div>
-        </div>
-        <div>
-          <div class="label">API Key</div>
-          <div class="note" style="margin:0;">همان مقدار <span class="ltr">PROXY_API_KEY</span> در تب Variables روی Railway</div>
-        </div>
-      </div>
-      <div class="label" style="margin-top:14px;">مدل‌های فعال</div>
-      <div class="badges">${modelsBadges}</div>
-    </div>
-
-    <div class="card">
-      <h2>تست زنده سیستم</h2>
-      <div class="row" style="margin-bottom:10px;">
-        <button type="button" class="secondary" id="healthBtn">بررسی مجدد سلامت سرور (/health)</button>
-      </div>
-      <div class="result" id="healthResult"></div>
-
-      <div class="label" style="margin-top:16px;">برای تست <span class="ltr">API Key</span> و اتصال شبکه به OpenCode، کلید خود را وارد کن (فقط در مرورگر تو می‌ماند):</div>
-      <div class="row">
-        <input type="password" id="apiKeyInput" placeholder="PROXY_API_KEY (e.g. sk-ocf-...)" autocomplete="off" />
-        <button type="button" id="testModelsBtn">تست کلید و مدل‌ها</button>
-        <button type="button" class="secondary" id="testGatewayBtn">تست شبکه به OpenCode</button>
-      </div>
-      <div class="result" id="authResult"></div>
-      <div class="result" id="gatewayResult"></div>
-
-      <p class="note">
-        توجه: دکمه Test در 9router بدون ابزار ارسال می‌شود و همچنان 400 می‌گیرد. اما وقتی Hermes ابزار واقعی <span class="ltr">read_file</span> خودش را بفرستد، به‌طور خودکار با <span class="ltr">read</span> نگاشت دوطرفه می‌شود (بدون ساخت ابزار جعلی).
-      </p>
-    </div>
-
-    <div class="card">
-      <h2>جزئیات فنی و دستور تست ترمینال</h2>
-      <div class="meta" style="margin-top:0; margin-bottom:12px;">
-        <div>
-          <div class="label">مقصد OpenCode</div>
-          <div class="mono" style="font-size:0.78rem;">${safeEndpoint}</div>
-        </div>
-        <div>
-          <div class="label">User-Agent / نسخه Node</div>
-          <div class="mono" style="font-size:0.78rem;">${safeUa} (${safeNode})</div>
-        </div>
-      </div>
-      <div class="row">
-        <div class="mono" id="curlText">${sampleCurl}</div>
-        <button type="button" class="secondary" id="copyCurlBtn">کپی دستور</button>
-      </div>
-    </div>
-  </div>
-
-  <script>
-    function showBox(id, ok, text) {
-      var el = document.getElementById(id);
-      el.className = "result show " + (ok ? "ok" : "err");
-      el.textContent = text;
-    }
-
-    function copyFrom(elId, btnId, origLabel) {
-      var text = document.getElementById(elId).textContent;
-      var btn = document.getElementById(btnId);
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(function () {
-          btn.textContent = "کپی شد ✓";
-          setTimeout(function () { btn.textContent = origLabel; }, 1500);
-        }).catch(function () {
-          btn.textContent = "کپی دستی انجام بده";
-          setTimeout(function () { btn.textContent = origLabel; }, 2000);
-        });
-      }
-    }
-
-    document.getElementById("copyBaseBtn").addEventListener("click", function () {
-      copyFrom("baseUrlText", "copyBaseBtn", "کپی Base URL");
-    });
-    document.getElementById("copyCurlBtn").addEventListener("click", function () {
-      copyFrom("curlText", "copyCurlBtn", "کپی دستور");
-    });
-
-    async function runHealthCheck() {
-      try {
-        var res = await fetch("/health", { cache: "no-store" });
-        var data = await res.json();
-        if (res.ok && data.status === "ok") {
-          document.getElementById("uptimeVal").textContent = data.uptimeSeconds + "s · :" + data.port;
-          showBox("healthResult", true, "سالم است (HTTP " + res.status + ") — ماژول لود شده و آماده دریافت درخواست از 9router و Hermes است.");
-        } else {
-          showBox("healthResult", false, "پاسخ غیرمنتظره (HTTP " + res.status + "): " + JSON.stringify(data));
-        }
-      } catch (err) {
-        document.getElementById("overallText").textContent = "خطا در ارتباط با سرور";
-        showBox("healthResult", false, "خطا در بررسی سلامت سرور: " + err.message);
-      }
-    }
-
-    document.getElementById("healthBtn").addEventListener("click", runHealthCheck);
-
-    document.getElementById("testModelsBtn").addEventListener("click", async function () {
-      var key = document.getElementById("apiKeyInput").value.trim();
-      if (!key) {
-        showBox("authResult", false, "اول مقدار PROXY_API_KEY را در کادر بالا وارد کن.");
-        return;
-      }
-      showBox("authResult", true, "در حال بررسی کلید...");
-      try {
-        var res = await fetch("/v1/models", {
-          headers: { Authorization: "Bearer " + key },
-          cache: "no-store"
-        });
-        var data = await res.json();
-        if (res.ok) {
-          var names = (data.data || []).map(function (m) { return m.id; }).join(", ");
-          showBox("authResult", true, "موفق! (HTTP 200) — کلید درست است. مدل‌های در دسترس برای 9router: " + names);
-        } else {
-          showBox("authResult", false, "ناموفق (HTTP " + res.status + "): " + ((data.error && data.error.message) || "کلید اشتباه است"));
-        }
-      } catch (err) {
-        showBox("authResult", false, "خطا در درخواست: " + err.message);
-      }
-    });
-
-    document.getElementById("testGatewayBtn").addEventListener("click", async function () {
-      var key = document.getElementById("apiKeyInput").value.trim();
-      if (!key) {
-        showBox("gatewayResult", false, "اول مقدار PROXY_API_KEY را در کادر بالا وارد کن.");
-        return;
-      }
-      showBox("gatewayResult", true, "در حال بررسی اتصال Railway به opencode.ai...");
-      try {
-        var res = await fetch("/api/check-gateway", {
-          headers: { Authorization: "Bearer " + key },
-          cache: "no-store"
-        });
-        var data = await res.json();
-        if (res.ok && data.reachable) {
-          showBox("gatewayResult", true, "اتصال شبکه برقرار است! سرور Railway به opencode.ai دسترسی دارد (HTTP " + data.status + " · زمان پاسخ: " + data.latencyMs + "ms).");
-        } else if (res.status === 401) {
-          showBox("gatewayResult", false, "کلید API اشتباه است (HTTP 401).");
-        } else {
-          showBox("gatewayResult", false, "عدم دسترسی به OpenCode: " + (data.error || ("HTTP " + res.status)));
-        }
-      } catch (err) {
-        showBox("gatewayResult", false, "خطا در بررسی شبکه: " + err.message);
-      }
-    });
-
-    runHealthCheck();
-  </script>
-</body>
-</html>`;
+function deriveConversationKey(req, model, messages) {
+	for (const headerName of SESSION_HEADERS) {
+		const value = req.headers[headerName];
+		if (typeof value === "string" && value.trim()) {
+			return `hdr:${value.trim()}`;
+		}
+	}
+	if (!Array.isArray(messages) || messages.length === 0) return undefined;
+	const firstSystem = messages.find((m) => m && m.role === "system");
+	const firstUser = messages.find((m) => m && m.role === "user");
+	if (!firstSystem && !firstUser) return undefined;
+	const seed = [
+		model,
+		firstSystem ? extractTextFromContent(firstSystem.content).slice(0, 2000) : "",
+		firstUser ? extractTextFromContent(firstUser.content).slice(0, 4000) : "",
+	].join("\n---\n");
+	const hash = createHash("sha256").update(seed).digest("hex").slice(0, 24);
+	return `conv:${hash}`;
 }
 
-async function readJsonBody(req) {
-  const chunks = [];
-  for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  const text = Buffer.concat(chunks).toString("utf8");
-  return text ? JSON.parse(text) : {};
+/**
+ * Bidirectional name alias for real Hermes `read_file` <-> `read` tools.
+ * Never fabricates a placeholder tool: only activates when the caller
+ * genuinely supplies `read_file` and does not already supply `read`.
+ */
+function applyReadFileAlias(messages, tools, toolChoice, enabled) {
+	if (!enabled || !Array.isArray(tools) || tools.length === 0) {
+		return { messages, tools, toolChoice, aliased: false };
+	}
+	const hasRead = tools.some((t) => t?.type === "function" && t.function?.name === "read");
+	const hasReadFile = tools.some((t) => t?.type === "function" && t.function?.name === "read_file");
+	if (hasRead || !hasReadFile) {
+		return { messages, tools, toolChoice, aliased: false };
+	}
+
+	const mappedTools = tools.map((t) =>
+		t?.type === "function" && t.function?.name === "read_file"
+			? { ...t, function: { ...t.function, name: "read" } }
+			: t,
+	);
+
+	const mappedMessages = messages.map((m) => {
+		if (!m || m.role !== "assistant" || !Array.isArray(m.tool_calls)) return m;
+		let changed = false;
+		const mappedCalls = m.tool_calls.map((tc) => {
+			if (tc?.function?.name === "read_file") {
+				changed = true;
+				return { ...tc, function: { ...tc.function, name: "read" } };
+			}
+			return tc;
+		});
+		return changed ? { ...m, tool_calls: mappedCalls } : m;
+	});
+
+	let mappedToolChoice = toolChoice;
+	if (
+		toolChoice &&
+		typeof toolChoice === "object" &&
+		toolChoice.type === "function" &&
+		toolChoice.function?.name === "read_file"
+	) {
+		mappedToolChoice = {
+			...toolChoice,
+			function: { ...toolChoice.function, name: "read" },
+		};
+	}
+
+	return {
+		messages: mappedMessages,
+		tools: mappedTools,
+		toolChoice: mappedToolChoice,
+		aliased: true,
+	};
 }
 
-function extractSystemAndMessages(rawMessages = []) {
-  const systemParts = [];
-  const messages = [];
-  for (const msg of rawMessages) {
-    if (msg?.role === "system" || msg?.role === "developer") {
-      if (typeof msg.content === "string") {
-        systemParts.push(msg.content);
-      } else if (Array.isArray(msg.content)) {
-        for (const part of msg.content) {
-          if (part?.type === "text" && typeof part.text === "string") {
-            systemParts.push(part.text);
-          }
-        }
-      }
-    } else {
-      messages.push(msg);
-    }
-  }
-  return { system: systemParts.join("\n\n"), messages };
+function makeChunk(id, created, model, delta, finishReason) {
+	return {
+		id,
+		object: "chat.completion.chunk",
+		created,
+		model,
+		choices: [{ index: 0, delta, finish_reason: finishReason }],
+	};
 }
 
-// Map a host agent's real file-reading tool (`read_file` in Hermes) to `read`
-// ONLY when the client actually supplied `read_file` and no `read` tool.
-// Never invents or injects a fake/placeholder tool.
-function prepareAgentToolsAndMessages(rawMessages, rawTools) {
-  const hasRead = rawTools.some(
-    (t) => t?.type === "function" && t.function?.name === "read"
-  );
-  const hasReadFile = rawTools.some(
-    (t) => t?.type === "function" && t.function?.name === "read_file"
-  );
-  const mappedFrom = !hasRead && hasReadFile ? "read_file" : null;
-
-  if (!mappedFrom) {
-    return { messages: rawMessages, tools: rawTools, mappedFrom: null };
-  }
-
-  const tools = rawTools.map((t) => {
-    if (t?.type === "function" && t.function?.name === mappedFrom) {
-      return {
-        ...t,
-        function: { ...t.function, name: "read" },
-      };
-    }
-    return t;
-  });
-
-  const messages = rawMessages.map((msg) => {
-    if (msg?.role === "assistant" && Array.isArray(msg.tool_calls)) {
-      return {
-        ...msg,
-        tool_calls: msg.tool_calls.map((tc) => {
-          if (tc?.function?.name === mappedFrom) {
-            return {
-              ...tc,
-              function: { ...tc.function, name: "read" },
-            };
-          }
-          return tc;
-        }),
-      };
-    }
-    if (msg?.role === "tool" && msg?.name === mappedFrom) {
-      return { ...msg, name: "read" };
-    }
-    return msg;
-  });
-
-  return { messages, tools, mappedFrom };
+function openAiErrorPayload(error) {
+	if (error instanceof OpenCodeFreeError) {
+		const status = errorCodeToHttpStatus(error.code, error.status);
+		const type =
+			status === 401
+				? "authentication_error"
+				: status === 429
+					? "rate_limit_error"
+					: status === 400
+						? "invalid_request_error"
+						: status === 403
+							? "permission_error"
+							: "api_error";
+		return {
+			status,
+			body: {
+				error: {
+					message: error.message,
+					type,
+					code: error.code,
+					...(error.detail ? { detail: error.detail } : {}),
+				},
+			},
+		};
+	}
+	const message = error instanceof Error ? error.message : String(error);
+	return {
+		status: 502,
+		body: {
+			error: {
+				message,
+				type: "api_error",
+				code: "upstream_error",
+			},
+		},
+	};
 }
 
-function normalizeToolCall(call, index, mappedFrom = null) {
-  let name = call?.name ?? call?.function?.name ?? "";
-  if (mappedFrom && name === "read") {
-    name = mappedFrom;
-  }
-  const rawArgs = call?.arguments ?? call?.function?.arguments ?? "{}";
-  const args = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs);
-  return {
-    index,
-    id: call?.id ?? `call_${Date.now()}_${index}`,
-    type: "function",
-    function: { name, arguments: args },
-  };
+export function createProxyServer(config = {}) {
+	const proxyApiKey = (config.proxyApiKey ?? process.env.PROXY_API_KEY ?? process.env.API_KEY ?? "").trim() || undefined;
+	const upstreamApiKey = (config.upstreamApiKey ?? process.env.OPENCODE_API_KEY ?? "").trim() || undefined;
+	const baseUrl = (config.baseUrl ?? process.env.OPENCODE_BASE_URL ?? "https://opencode.ai/inference/openai/v1").trim();
+	const clientLabel = (config.client ?? process.env.OPENCODE_CLIENT ?? "opencode-free").trim() || "opencode-free";
+	const clientVersion = (config.clientVersion ?? process.env.OPENCODE_UA_VERSION)?.trim() || undefined;
+	const maxAttempts = Math.max(1, parsePositiveInt(config.maxAttempts ?? process.env.OPENCODE_MAX_ATTEMPTS, 5));
+	const retryBackoffMs = parsePositiveInt(config.retryBackoffMs ?? process.env.OPENCODE_RETRY_BACKOFF_MS, 1200);
+	const timeoutMs = Math.max(1000, parsePositiveInt(config.timeoutMs ?? process.env.OPENCODE_TIMEOUT_MS, 120_000));
+	const maxBodyBytes = Math.max(1024, parsePositiveInt(config.maxBodyBytes ?? process.env.MAX_BODY_BYTES, DEFAULT_MAX_BODY_BYTES));
+	const aliasReadFile =
+		config.aliasReadFile !== undefined
+			? Boolean(config.aliasReadFile)
+			: process.env.OPENCODE_ALIAS_READ_FILE !== "0";
+	const skipFreeModelCheck =
+		config.skipFreeModelCheck !== undefined
+			? Boolean(config.skipFreeModelCheck)
+			: process.env.OPENCODE_SKIP_MODEL_CHECK === "1";
+
+	const catalog = new OpenCodeCatalog({
+		catalogUrl: config.catalogUrl ?? process.env.OPENCODE_CATALOG_URL ?? OPENCODE_CATALOG_URL,
+		ttlMs: parsePositiveInt(config.catalogTtlMs ?? process.env.OPENCODE_CATALOG_TTL_MS, 60 * 60 * 1000),
+		...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
+	});
+
+	const client = createOpenCodeFree({
+		client: clientLabel,
+		...(clientVersion ? { clientVersion } : {}),
+		...(upstreamApiKey ? { apiKey: upstreamApiKey } : {}),
+		baseUrl,
+		maxAttempts,
+		retryBackoffMs,
+		skipFreeModelCheck,
+		...(config.fetchImpl ? { fetchImpl: config.fetchImpl } : {}),
+	});
+
+	// Keep the client's known free model IDs synced with the live catalog.
+	const syncCatalogIds = async () => {
+		const freeIds = await catalog.getFreeModelIds();
+		client.setExtraFreeModelIds(freeIds);
+	};
+
+	const server = createServer(async (req, res) => {
+		const method = (req.method ?? "GET").toUpperCase();
+		const url = new URL(req.url ?? "/", "http://127.0.0.1");
+		const pathname = url.pathname.replace(/\/+$/, "") || "/";
+
+		if (method === "OPTIONS") {
+			res.writeHead(204, CORS_HEADERS);
+			res.end();
+			return;
+		}
+
+		if (method === "GET" && pathname === "/") {
+			sendJson(res, 200, {
+				service: "opencode-free-proxy",
+				status: "ok",
+				mode: client.authenticated ? "authenticated" : "keyless",
+				endpoints: ["/health", "/v1/models", "/v1/chat/completions"],
+			});
+			return;
+		}
+
+		if (method === "GET" && pathname === "/health") {
+			const cachedFree = catalog.getCachedModels({ freeOnly: true });
+			sendJson(res, 200, {
+				ok: true,
+				mode: client.authenticated ? "authenticated" : "keyless",
+				authRequired: Boolean(proxyApiKey),
+				uaVersion: getOpenCodeClientVersion(clientVersion),
+				baseUrl,
+				catalogSource: catalog.source,
+				freeModelCount: cachedFree.length,
+			});
+			return;
+		}
+
+		// Protect API endpoints when PROXY_API_KEY / API_KEY is set.
+		const isApiRoute =
+			pathname === "/v1/models" ||
+			pathname === "/models" ||
+			pathname === "/v1/chat/completions" ||
+			pathname === "/chat/completions";
+
+		if (!isApiRoute) {
+			sendJson(res, 404, {
+				error: {
+					message: `Unknown route: ${method} ${pathname}`,
+					type: "invalid_request_error",
+					code: "not_found",
+				},
+			});
+			return;
+		}
+
+		const incomingKey = extractIncomingApiKey(req);
+		if (!verifyProxyKey(incomingKey, proxyApiKey)) {
+			sendJson(res, 401, {
+				error: {
+					message: "Invalid or missing proxy API key.",
+					type: "authentication_error",
+					code: "invalid_api_key",
+				},
+			});
+			return;
+		}
+
+		if (method === "GET" && (pathname === "/v1/models" || pathname === "/models")) {
+			const models = await catalog.getModels({ freeOnly: !client.authenticated });
+			client.setExtraFreeModelIds(models.filter((m) => m.free).map((m) => m.id));
+			const created = Math.floor(Date.now() / 1000);
+			sendJson(res, 200, {
+				object: "list",
+				data: models.map((m) => ({
+					id: m.id,
+					object: "model",
+					created,
+					owned_by: "opencode",
+					...(m.contextWindow !== undefined ? { context_window: m.contextWindow } : {}),
+					...(m.maxOutputTokens !== undefined ? { max_output_tokens: m.maxOutputTokens } : {}),
+					...(m.nativeApi !== undefined ? { native_api: m.nativeApi } : {}),
+				})),
+			});
+			return;
+		}
+
+		if (method === "POST" && (pathname === "/v1/chat/completions" || pathname === "/chat/completions")) {
+			let body;
+			try {
+				body = await readJsonBody(req, maxBodyBytes);
+			} catch (err) {
+				const status = err?.status ?? 400;
+				sendJson(res, status, {
+					error: {
+						message: err?.message ?? "Invalid request body.",
+						type: "invalid_request_error",
+						code: status === 413 ? "payload_too_large" : "invalid_json",
+					},
+				});
+				return;
+			}
+
+			if (typeof body.model !== "string" || !body.model.trim()) {
+				sendJson(res, 400, {
+					error: {
+						message: "`model` must be a non-empty string.",
+						type: "invalid_request_error",
+						code: "invalid_request",
+					},
+				});
+				return;
+			}
+			if (!Array.isArray(body.messages)) {
+				sendJson(res, 400, {
+					error: {
+						message: "`messages` must be an array.",
+						type: "invalid_request_error",
+						code: "invalid_request",
+					},
+				});
+				return;
+			}
+
+			if (!client.authenticated && !skipFreeModelCheck) {
+				await syncCatalogIds();
+			}
+
+			const model = normalizeModelId(body.model);
+			const rawTools = Array.isArray(body.tools) ? body.tools : undefined;
+			const { messages, tools, toolChoice, aliased } = applyReadFileAlias(
+				body.messages,
+				rawTools,
+				body.tool_choice,
+				!client.authenticated && aliasReadFile,
+			);
+
+			const conversationKey = deriveConversationKey(req, model, body.messages);
+			const conversation = client.conversation(conversationKey);
+
+			const controller = new AbortController();
+			const onClientClose = () => {
+				if (!res.writableEnded) controller.abort();
+			};
+			res.on("close", onClientClose);
+
+			const chatRequest = {
+				model,
+				messages,
+				...(tools !== undefined ? { tools } : {}),
+				...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
+				...(body.top_p !== undefined ? { top_p: body.top_p } : {}),
+				...(body.max_tokens !== undefined ? { max_tokens: body.max_tokens } : {}),
+				...(body.max_completion_tokens !== undefined
+					? { max_completion_tokens: body.max_completion_tokens }
+					: {}),
+				...(body.stop !== undefined ? { stop: body.stop } : {}),
+				...(toolChoice !== undefined ? { tool_choice: toolChoice } : {}),
+				...(body.reasoning_effort !== undefined ? { reasoning_effort: body.reasoning_effort } : {}),
+				...(body.presence_penalty !== undefined ? { presence_penalty: body.presence_penalty } : {}),
+				...(body.frequency_penalty !== undefined ? { frequency_penalty: body.frequency_penalty } : {}),
+				...(body.response_format !== undefined ? { response_format: body.response_format } : {}),
+				...(body.stream_options !== undefined ? { stream_options: body.stream_options } : {}),
+				timeoutMs,
+				signal: controller.signal,
+			};
+
+			const completionId = `chatcmpl-${randomUUID().replace(/-/g, "").slice(0, 24)}`;
+			const created = Math.floor(Date.now() / 1000);
+			const wantsStream = body.stream === true;
+
+			try {
+				if (wantsStream) {
+					const iter = conversation.stream(chatRequest)[Symbol.asyncIterator]();
+					// Pull the first event BEFORE sending HTTP 200 so upstream 403/426/429
+					// errors return their real status code for 9router auto-fallback.
+					const first = await iter.next();
+
+					if (controller.signal.aborted || res.writableEnded) {
+						if (typeof iter.return === "function") await iter.return().catch(() => {});
+						return;
+					}
+
+					res.writeHead(200, {
+						"Content-Type": "text/event-stream; charset=utf-8",
+						"Cache-Control": "no-cache, no-transform",
+						Connection: "keep-alive",
+						"X-Accel-Buffering": "no",
+						...CORS_HEADERS,
+					});
+
+					let roleSent = false;
+					let toolCallIndex = 0;
+					let sawToolCalls = false;
+					let finished = false;
+
+					const writeSse = (obj) => {
+						if (!res.writableEnded) res.write(`data: ${JSON.stringify(obj)}\n\n`);
+					};
+
+					const emitEvent = (event) => {
+						if (event.type === "text") {
+							const delta = roleSent ? { content: event.delta } : { role: "assistant", content: event.delta };
+							roleSent = true;
+							writeSse(makeChunk(completionId, created, model, delta, null));
+						} else if (event.type === "reasoning") {
+							const delta = roleSent
+								? { reasoning_content: event.delta }
+								: { role: "assistant", reasoning_content: event.delta };
+							roleSent = true;
+							writeSse(makeChunk(completionId, created, model, delta, null));
+						} else if (event.type === "tool_call") {
+							sawToolCalls = true;
+							const name = aliased && event.call.name === "read" ? "read_file" : event.call.name;
+							const tc = {
+								index: toolCallIndex++,
+								id: event.call.id || `call_${randomUUID().slice(0, 12)}`,
+								type: "function",
+								function: { name, arguments: event.call.arguments },
+							};
+							const delta = roleSent ? { tool_calls: [tc] } : { role: "assistant", tool_calls: [tc] };
+							roleSent = true;
+							writeSse(makeChunk(completionId, created, model, delta, null));
+						} else if (event.type === "done") {
+							finished = true;
+							const finishReason = event.finishReason ?? (sawToolCalls ? "tool_calls" : "stop");
+							writeSse(makeChunk(completionId, created, model, {}, finishReason));
+							if (event.usage !== undefined) {
+								writeSse({
+									id: completionId,
+									object: "chat.completion.chunk",
+									created,
+									model,
+									choices: [],
+									usage: event.usage,
+								});
+							}
+						}
+					};
+
+					try {
+						if (!first.done) {
+							emitEvent(first.value);
+							for (;;) {
+								const next = await iter.next();
+								if (next.done || controller.signal.aborted || res.writableEnded) break;
+								emitEvent(next.value);
+							}
+						}
+						if (!finished && !res.writableEnded) {
+							writeSse(
+								makeChunk(
+									completionId,
+									created,
+									model,
+									roleSent ? {} : { role: "assistant", content: "" },
+									sawToolCalls ? "tool_calls" : "stop",
+								),
+							);
+						}
+						if (!res.writableEnded) {
+							res.write("data: [DONE]\n\n");
+							res.end();
+						}
+					} catch (streamErr) {
+						if (!controller.signal.aborted && !res.writableEnded) {
+							const { body: errBody } = openAiErrorPayload(streamErr);
+							writeSse(errBody);
+							res.write("data: [DONE]\n\n");
+							res.end();
+						}
+					} finally {
+						if (typeof iter.return === "function") await iter.return().catch(() => {});
+					}
+					return;
+				}
+
+				const result = await conversation.chat(chatRequest);
+				if (controller.signal.aborted || res.writableEnded) return;
+
+				const toolCalls = result.toolCalls.map((call) => ({
+					id: call.id || `call_${randomUUID().slice(0, 12)}`,
+					type: "function",
+					function: {
+						name: aliased && call.name === "read" ? "read_file" : call.name,
+						arguments: call.arguments,
+					},
+				}));
+				const message = {
+					role: "assistant",
+					content: result.text || (toolCalls.length > 0 ? null : ""),
+					...(result.reasoning ? { reasoning_content: result.reasoning } : {}),
+					...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
+				};
+				const finishReason = result.finishReason ?? (toolCalls.length > 0 ? "tool_calls" : "stop");
+
+				sendJson(res, 200, {
+					id: completionId,
+					object: "chat.completion",
+					created,
+					model,
+					choices: [{ index: 0, message, finish_reason: finishReason }],
+					usage: result.usage ?? { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+				});
+			} catch (err) {
+				if (controller.signal.aborted || res.writableEnded) return;
+				const { status, body: errBody } = openAiErrorPayload(err);
+				sendJson(res, status, errBody);
+			} finally {
+				res.off("close", onClientClose);
+			}
+			return;
+		}
+
+		sendJson(res, 405, {
+			error: {
+				message: `Method ${method} not allowed for ${pathname}`,
+				type: "invalid_request_error",
+				code: "method_not_allowed",
+			},
+		});
+	});
+
+	server.requestTimeout = Math.max(timeoutMs + 15_000, 135_000);
+	server.headersTimeout = 60_000;
+	server.keepAliveTimeout = 65_000;
+
+	return { server, catalog, client, proxyApiKey, baseUrl, clientVersion, aliasReadFile };
 }
 
-function mapErrorStatus(err) {
-  if (typeof err?.status === "number" && err.status >= 400 && err.status <= 599) {
-    return err.status;
-  }
-  switch (err?.code) {
-    case "invalid_request":
-      return 400;
-    case "invalid_credential":
-    case "expired_credential":
-      return 401;
-    case "free_tier_rejected":
-      return 403;
-    case "upgrade_required":
-      return 426;
-    case "rate_limited":
-      return 429;
-    default:
-      return 502;
-  }
+function listenWithDualStackFallback(server, port, host) {
+	return new Promise((resolvePromise, rejectPromise) => {
+		const onError = (err) => {
+			if (host === "::" && (err?.code === "EAFNOSUPPORT" || err?.code === "EADDRNOTAVAIL")) {
+				server.removeListener("error", onError);
+				server.listen({ port, host: "0.0.0.0" }, () => resolvePromise("0.0.0.0"));
+				return;
+			}
+			rejectPromise(err);
+		};
+		server.once("error", onError);
+		const opts = host === "::" ? { port, host, ipv6Only: false } : { port, host };
+		server.listen(opts, () => {
+			server.removeListener("error", onError);
+			resolvePromise(host);
+		});
+	});
 }
 
-function writeSse(res, payload) {
-  res.write(`data: ${JSON.stringify(payload)}\n\n`);
+// Start only when executed directly (allows unit tests to import `createProxyServer`).
+const isDirectRun =
+	process.argv[1] !== undefined && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+	const port = parsePositiveInt(process.env.PORT, DEFAULT_PORT) || DEFAULT_PORT;
+	const host = (process.env.HOST ?? "::").trim() || "::";
+	const instance = createProxyServer();
+
+	const boundHost = await listenWithDualStackFallback(instance.server, port, host);
+	// Warm the live catalog in the background without blocking startup/healthcheck.
+	instance.catalog.refresh(true).catch(() => {});
+
+	const modeLabel = instance.client.authenticated ? "authenticated (OPENCODE_API_KEY)" : "keyless (free-tier)";
+	console.log(
+		`[opencode-free-proxy] listening on [${boundHost}]:${port} | mode=${modeLabel} | ua=${getOpenCodeClientVersion(instance.clientVersion)} | upstream=${instance.baseUrl} | auth=${instance.proxyApiKey ? "enabled" : "DISABLED (warning)"} | read_file_alias=${instance.aliasReadFile}`,
+	);
+	if (!instance.proxyApiKey) {
+		console.warn(
+			"[opencode-free-proxy] WARNING: PROXY_API_KEY is not set. Set PROXY_API_KEY in Railway variables before exposing publicly.",
+		);
+	}
+
+	const shutdown = (signal) => {
+		console.log(`[opencode-free-proxy] received ${signal}, shutting down...`);
+		instance.server.close(() => process.exit(0));
+		setTimeout(() => process.exit(1), 10_000).unref();
+	};
+	process.on("SIGTERM", () => shutdown("SIGTERM"));
+	process.on("SIGINT", () => shutdown("SIGINT"));
 }
-
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-  const pathname = url.pathname.replace(/\/+$/, "") || "/";
-
-  if (req.method === "GET" && pathname === "/") {
-    const html = renderDashboardHtml(getRequestBaseUrl(req));
-    res.writeHead(200, {
-      "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-    });
-    return res.end(html);
-  }
-
-  if (req.method === "GET" && pathname === "/health") {
-    return sendJson(res, 200, getHealthPayload());
-  }
-
-  if (req.method === "GET" && pathname === "/api/check-gateway") {
-    if (!isAuthorized(req)) {
-      return sendJson(res, 401, {
-        error: { message: "Invalid API key", type: "invalid_api_key" },
-      });
-    }
-    const start = Date.now();
-    try {
-      const targetOrigin = new URL(opencode.endpoint).origin;
-      const probe = await fetch(targetOrigin, {
-        method: "HEAD",
-        signal: AbortSignal.timeout(8000),
-      });
-      return sendJson(res, 200, {
-        reachable: true,
-        status: probe.status,
-        latencyMs: Date.now() - start,
-        endpoint: opencode.endpoint,
-      });
-    } catch (err) {
-      return sendJson(res, 200, {
-        reachable: false,
-        latencyMs: Date.now() - start,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-  }
-
-  if (!pathname.startsWith("/v1/")) {
-    return sendJson(res, 404, { error: { message: "Not found", type: "not_found" } });
-  }
-
-  if (!isAuthorized(req)) {
-    return sendJson(res, 401, {
-      error: { message: "Invalid API key", type: "invalid_api_key" },
-    });
-  }
-
-  if (req.method === "GET" && pathname === "/v1/models") {
-    const now = Math.floor(Date.now() / 1000);
-    return sendJson(res, 200, {
-      object: "list",
-      data: MODELS.map((id) => ({
-        id,
-        object: "model",
-        created: now,
-        owned_by: "opencode-free",
-      })),
-    });
-  }
-
-  if (req.method === "POST" && pathname === "/v1/chat/completions") {
-    let body;
-    try {
-      body = await readJsonBody(req);
-    } catch {
-      return sendJson(res, 400, {
-        error: { message: "Invalid JSON body", type: "invalid_request" },
-      });
-    }
-
-    const model = body.model || MODELS[0];
-    const stream = Boolean(body.stream);
-    const { system, messages: baseMessages } = extractSystemAndMessages(body.messages);
-    const rawTools = Array.isArray(body.tools) ? body.tools : [];
-    const { messages, tools, mappedFrom } = prepareAgentToolsAndMessages(baseMessages, rawTools);
-
-    const sessionHeader = req.headers["x-session-id"] || req.headers["x-opencode-session"];
-    const sessionKey =
-      (typeof sessionHeader === "string" ? sessionHeader : undefined) ||
-      (typeof body.user === "string" ? body.user : undefined);
-
-    const conversation = opencode.conversation(sessionKey);
-    const completionId = `chatcmpl-${Date.now()}`;
-    const created = Math.floor(Date.now() / 1000);
-
-    const controller = new AbortController();
-    res.on("close", () => {
-      if (!res.writableEnded) controller.abort();
-    });
-
-    const requestPayload = {
-      model,
-      ...(system ? { system } : {}),
-      messages,
-      tools,
-      signal: controller.signal,
-    };
-
-    try {
-      if (!stream) {
-        const result = await conversation.chat(requestPayload);
-
-        const message = {
-          role: "assistant",
-          content: result.text ? result.text : result.toolCalls?.length ? null : "",
-        };
-        if (result.reasoning) message.reasoning_content = result.reasoning;
-        if (result.toolCalls?.length) {
-          message.tool_calls = result.toolCalls.map((call, i) => {
-            const { index: _index, ...rest } = normalizeToolCall(call, i, mappedFrom);
-            return rest;
-          });
-        }
-
-        return sendJson(res, 200, {
-          id: completionId,
-          object: "chat.completion",
-          created,
-          model,
-          choices: [
-            {
-              index: 0,
-              message,
-              finish_reason: result.finishReason || "stop",
-            },
-          ],
-          ...(result.usage ? { usage: result.usage } : {}),
-        });
-      }
-
-      let toolIndex = 0;
-      let sentRole = false;
-      let sentDone = false;
-
-      const ensureSseHeaders = () => {
-        if (!res.headersSent) {
-          res.writeHead(200, {
-            "Content-Type": "text/event-stream; charset=utf-8",
-            "Cache-Control": "no-cache, no-transform",
-            Connection: "keep-alive",
-            "X-Accel-Buffering": "no",
-          });
-        }
-      };
-
-      for await (const event of conversation.stream(requestPayload)) {
-        ensureSseHeaders();
-        const rolePart = sentRole ? {} : ((sentRole = true), { role: "assistant" });
-
-        if (event.type === "text") {
-          writeSse(res, {
-            id: completionId,
-            object: "chat.completion.chunk",
-            created,
-            model,
-            choices: [
-              {
-                index: 0,
-                delta: { ...rolePart, content: event.delta },
-                finish_reason: null,
-              },
-            ],
-          });
-        } else if (event.type === "reasoning") {
-          writeSse(res, {
-            id: completionId,
-            object: "chat.completion.chunk",
-            created,
-            model,
-            choices: [
-              {
-                index: 0,
-                delta: { ...rolePart, reasoning_content: event.delta },
-                finish_reason: null,
-              },
-            ],
-          });
-        } else if (event.type === "tool_call") {
-          writeSse(res, {
-            id: completionId,
-            object: "chat.completion.chunk",
-            created,
-            model,
-            choices: [
-              {
-                index: 0,
-                delta: {
-                  ...rolePart,
-                  tool_calls: [normalizeToolCall(event.call, toolIndex++, mappedFrom)],
-                },
-                finish_reason: null,
-              },
-            ],
-          });
-        } else if (event.type === "done") {
-          sentDone = true;
-          writeSse(res, {
-            id: completionId,
-            object: "chat.completion.chunk",
-            created,
-            model,
-            choices: [
-              { index: 0, delta: {}, finish_reason: event.finishReason || "stop" },
-            ],
-            ...(event.usage ? { usage: event.usage } : {}),
-          });
-        }
-      }
-
-      ensureSseHeaders();
-      if (!sentDone) {
-        writeSse(res, {
-          id: completionId,
-          object: "chat.completion.chunk",
-          created,
-          model,
-          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-        });
-      }
-      res.write("data: [DONE]\n\n");
-      return res.end();
-    } catch (err) {
-      const status = mapErrorStatus(err);
-      const code = err?.code || "gateway_error";
-      const message = err?.message || "Upstream request failed";
-      if (!res.headersSent) {
-        return sendJson(res, status, { error: { message, type: code, code } });
-      }
-      if (!res.writableEnded) {
-        writeSse(res, { error: { message, type: code, code } });
-        res.end();
-      }
-      return;
-    }
-  }
-
-  return sendJson(res, 404, { error: { message: "Not found", type: "not_found" } });
-});
-
-server.listen(PORT, "0.0.0.0", () => {
-  console.log(`opencode-free proxy listening on 0.0.0.0:${PORT}`);
-});
