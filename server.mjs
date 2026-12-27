@@ -4,7 +4,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-const PORT = Number(process.env.PORT || 3000);
+const PORT = Number(process.env.PORT || 8080);
 const PROXY_API_KEY = (process.env.PROXY_API_KEY || "").trim();
 const MODELS = (process.env.MODELS?.trim() || "glm-5.3-flash-free,deepseek-v4.1-flash-free")
   .split(",")
@@ -105,6 +105,7 @@ function getHealthPayload() {
     moduleLoaded: true,
     apiKeyConfigured: Boolean(PROXY_API_KEY),
     models: MODELS,
+    toolAlias: "read_file <-> read (only when client sends real read_file)",
     endpoint: opencode.endpoint,
     userAgent: USER_AGENT,
     nodeVersion: process.version,
@@ -144,7 +145,6 @@ function renderDashboardHtml(baseUrl) {
       --muted: #98a8cc;
       --ok: #22c55e;
       --ok-bg: rgba(34, 197, 94, 0.12);
-      --warn: #f59e0b;
       --err: #ef4444;
       --err-bg: rgba(239, 68, 68, 0.12);
       --accent: #3b82f6;
@@ -208,12 +208,7 @@ function renderDashboardHtml(baseUrl) {
     .value { font-size: 1rem; font-weight: 700; word-break: break-all; }
     .value.ok { color: #86efac; }
     h2 { margin: 0 0 12px; font-size: 1.05rem; }
-    .row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      align-items: center;
-    }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
     .mono {
       direction: ltr;
       text-align: left;
@@ -240,10 +235,7 @@ function renderDashboardHtml(baseUrl) {
       transition: background 0.15s;
     }
     button:hover { background: var(--accent-hover); }
-    button.secondary {
-      background: #1f2b4d;
-      border: 1px solid var(--border);
-    }
+    button.secondary { background: #1f2b4d; border: 1px solid var(--border); }
     button.secondary:hover { background: #293864; }
     input[type="password"] {
       direction: ltr;
@@ -297,11 +289,7 @@ function renderDashboardHtml(baseUrl) {
       background: var(--err-bg);
       color: #fecaca;
     }
-    .note {
-      color: var(--muted);
-      font-size: 0.85rem;
-      margin: 10px 0 0;
-    }
+    .note { color: var(--muted); font-size: 0.85rem; margin: 10px 0 0; }
     .ltr { direction: ltr; unicode-bidi: embed; }
   </style>
 </head>
@@ -310,7 +298,7 @@ function renderDashboardHtml(baseUrl) {
     <header>
       <div>
         <h1>سرور پروکسی <span class="ltr">opencode-free</span></h1>
-        <p class="subtitle">پل سازگار با OpenAI برای اتصال مدل‌های رایگان OpenCode به 9router</p>
+        <p class="subtitle">پل سازگار با OpenAI برای اتصال مدل‌های رایگان OpenCode به 9router و Hermes</p>
       </div>
       <div class="status-pill" id="overallPill">
         <span class="dot"></span>
@@ -328,8 +316,8 @@ function renderDashboardHtml(baseUrl) {
         <div class="value ok">تنظیم شده ✓</div>
       </div>
       <div class="card">
-        <div class="label">تعداد مدل‌ها</div>
-        <div class="value">${escapeHtml(String(health.models.length))} مدل</div>
+        <div class="label">نگاشت ابزار Hermes</div>
+        <div class="value ok ltr">read_file ↔ read ✓</div>
       </div>
       <div class="card">
         <div class="label">آپتایم / پورت</div>
@@ -375,7 +363,7 @@ function renderDashboardHtml(baseUrl) {
       <div class="result" id="gatewayResult"></div>
 
       <p class="note">
-        توجه: گیت‌وی OpenCode برای چت واقعی، وجود ابزار <span class="ltr">read</span> واقعی را در درخواست الزام می‌کند. بنابراین تست واقعی تولید متن را از طریق 9router و یک ابزار کدنویسی (مثل Cursor / Cline / Claude Code) انجام بده.
+        توجه: دکمه Test در 9router بدون ابزار ارسال می‌شود و همچنان 400 می‌گیرد. اما وقتی Hermes ابزار واقعی <span class="ltr">read_file</span> خودش را بفرستد، به‌طور خودکار با <span class="ltr">read</span> نگاشت دوطرفه می‌شود (بدون ساخت ابزار جعلی).
       </p>
     </div>
 
@@ -432,7 +420,7 @@ function renderDashboardHtml(baseUrl) {
         var data = await res.json();
         if (res.ok && data.status === "ok") {
           document.getElementById("uptimeVal").textContent = data.uptimeSeconds + "s · :" + data.port;
-          showBox("healthResult", true, "سالم است (HTTP " + res.status + ") — ماژول لود شده و آماده دریافت درخواست از 9router است.");
+          showBox("healthResult", true, "سالم است (HTTP " + res.status + ") — ماژول لود شده و آماده دریافت درخواست از 9router و Hermes است.");
         } else {
           showBox("healthResult", false, "پاسخ غیرمنتظره (HTTP " + res.status + "): " + JSON.stringify(data));
         }
@@ -529,8 +517,61 @@ function extractSystemAndMessages(rawMessages = []) {
   return { system: systemParts.join("\n\n"), messages };
 }
 
-function normalizeToolCall(call, index) {
-  const name = call?.name ?? call?.function?.name ?? "";
+// Map a host agent's real file-reading tool (`read_file` in Hermes) to `read`
+// ONLY when the client actually supplied `read_file` and no `read` tool.
+// Never invents or injects a fake/placeholder tool.
+function prepareAgentToolsAndMessages(rawMessages, rawTools) {
+  const hasRead = rawTools.some(
+    (t) => t?.type === "function" && t.function?.name === "read"
+  );
+  const hasReadFile = rawTools.some(
+    (t) => t?.type === "function" && t.function?.name === "read_file"
+  );
+  const mappedFrom = !hasRead && hasReadFile ? "read_file" : null;
+
+  if (!mappedFrom) {
+    return { messages: rawMessages, tools: rawTools, mappedFrom: null };
+  }
+
+  const tools = rawTools.map((t) => {
+    if (t?.type === "function" && t.function?.name === mappedFrom) {
+      return {
+        ...t,
+        function: { ...t.function, name: "read" },
+      };
+    }
+    return t;
+  });
+
+  const messages = rawMessages.map((msg) => {
+    if (msg?.role === "assistant" && Array.isArray(msg.tool_calls)) {
+      return {
+        ...msg,
+        tool_calls: msg.tool_calls.map((tc) => {
+          if (tc?.function?.name === mappedFrom) {
+            return {
+              ...tc,
+              function: { ...tc.function, name: "read" },
+            };
+          }
+          return tc;
+        }),
+      };
+    }
+    if (msg?.role === "tool" && msg?.name === mappedFrom) {
+      return { ...msg, name: "read" };
+    }
+    return msg;
+  });
+
+  return { messages, tools, mappedFrom };
+}
+
+function normalizeToolCall(call, index, mappedFrom = null) {
+  let name = call?.name ?? call?.function?.name ?? "";
+  if (mappedFrom && name === "read") {
+    name = mappedFrom;
+  }
   const rawArgs = call?.arguments ?? call?.function?.arguments ?? "{}";
   const args = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs);
   return {
@@ -646,8 +687,9 @@ const server = http.createServer(async (req, res) => {
 
     const model = body.model || MODELS[0];
     const stream = Boolean(body.stream);
-    const { system, messages } = extractSystemAndMessages(body.messages);
-    const tools = Array.isArray(body.tools) ? body.tools : [];
+    const { system, messages: baseMessages } = extractSystemAndMessages(body.messages);
+    const rawTools = Array.isArray(body.tools) ? body.tools : [];
+    const { messages, tools, mappedFrom } = prepareAgentToolsAndMessages(baseMessages, rawTools);
 
     const sessionHeader = req.headers["x-session-id"] || req.headers["x-opencode-session"];
     const sessionKey =
@@ -682,7 +724,7 @@ const server = http.createServer(async (req, res) => {
         if (result.reasoning) message.reasoning_content = result.reasoning;
         if (result.toolCalls?.length) {
           message.tool_calls = result.toolCalls.map((call, i) => {
-            const { index: _index, ...rest } = normalizeToolCall(call, i);
+            const { index: _index, ...rest } = normalizeToolCall(call, i, mappedFrom);
             return rest;
           });
         }
@@ -761,7 +803,7 @@ const server = http.createServer(async (req, res) => {
                 index: 0,
                 delta: {
                   ...rolePart,
-                  tool_calls: [normalizeToolCall(event.call, toolIndex++)],
+                  tool_calls: [normalizeToolCall(event.call, toolIndex++, mappedFrom)],
                 },
                 finish_reason: null,
               },
