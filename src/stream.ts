@@ -1,24 +1,18 @@
 /**
  * Minimal OpenAI-compatible SSE chunk reader + delta accumulator.
  *
- * The free-tier gateway emits standard `data: {json}` lines terminated by
- * `data: [DONE]`. This parser handles cross-chunk line splits, ignores
- * `event:`/comment lines, surfaces `usage` when the final chunk carries it,
- * and accumulates streamed tool_call deltas into complete calls.
+ * Handles cross-chunk line splits, ignores `event:`/comment lines, surfaces
+ * `usage`, accepts both `reasoning_content` and `reasoning`, and flushes
+ * accumulated tool calls on any non-null `finish_reason`, `[DONE]`, or `end()`
+ * so models that finish tool calls with `finish_reason: "stop"` never drop them.
  */
 
 export interface SseChunkHandler {
-	/** Called for each assistant content delta. */
 	onText?: (delta: string) => void;
-	/** Called for each reasoning delta (models that emit `reasoning_content`). */
 	onReasoning?: (delta: string) => void;
-	/** Called once per complete tool call, when its arguments finish streaming. */
 	onToolCall?: (call: { id: string; name: string; arguments: string }) => void;
-	/** Called with `finish_reason` when the final choice chunk arrives. */
 	onFinishReason?: (finishReason: string | null) => void;
-	/** Called when the final chunk carries a usage object. */
 	onUsage?: (usage: Record<string, unknown>) => void;
-	/** Gateway error object delivered in-stream; should typically throw. */
 	onError?: (error: unknown) => void;
 }
 
@@ -26,7 +20,6 @@ interface ToolCallBuffer {
 	id: string;
 	name: string;
 	arguments: string;
-	/** flushing guard: a call is emitted exactly once */
 	emitted: boolean;
 }
 
@@ -36,7 +29,6 @@ export class SseParser {
 
 	constructor(private readonly handlers: SseChunkHandler) {}
 
-	/** Feed one raw HTTP-chunk worth of text; returns remaining partial line. */
 	feed(text: string): void {
 		this.#buffer += text;
 		let sep: number;
@@ -47,21 +39,24 @@ export class SseParser {
 		}
 	}
 
-	/** Process any trailing buffered line (call after the stream truly ends). */
 	end(): void {
 		if (this.#buffer.trim()) this.#handleLine(this.#buffer.replace(/\r$/, ""));
 		this.#buffer = "";
+		this.#flushToolCalls();
 	}
 
 	#handleLine(line: string): void {
 		if (!line.startsWith("data:")) return;
 		const payload = line.slice(5).trim();
-		if (!payload || payload === "[DONE]") return;
+		if (!payload) return;
+		if (payload === "[DONE]") {
+			this.#flushToolCalls();
+			return;
+		}
 		let parsed: any;
 		try {
 			parsed = JSON.parse(payload);
 		} catch {
-			// Unparseable data line: ignore (documented behaviour).
 			return;
 		}
 		if (parsed.error !== undefined) {
@@ -77,16 +72,22 @@ export class SseParser {
 		const finishReason: string | null = choice.finish_reason ?? null;
 		const delta = choice.delta ?? {};
 		if (typeof finishReason === "string" && finishReason) this.handlers.onFinishReason?.(finishReason);
-		// Consume the deltas FIRST, then treat `finish_reason: "tool_calls"` as
-		// the completion signal (tool-call arguments stream as fragments).
 		if (Array.isArray(delta.tool_calls)) {
 			for (const tc of delta.tool_calls as any[]) this.#accumulateToolCall(tc);
 		}
 		if (typeof delta.content === "string" && delta.content) this.handlers.onText?.(delta.content);
-		if (typeof delta.reasoning_content === "string" && delta.reasoning_content) {
-			this.handlers.onReasoning?.(delta.reasoning_content);
+		const reasoningDelta =
+			typeof delta.reasoning_content === "string" && delta.reasoning_content
+				? delta.reasoning_content
+				: typeof delta.reasoning === "string" && delta.reasoning
+					? delta.reasoning
+					: "";
+		if (reasoningDelta) {
+			this.handlers.onReasoning?.(reasoningDelta);
 		}
-		if (finishReason === "tool_calls") this.#flushToolCalls();
+		if (typeof finishReason === "string" && finishReason) {
+			this.#flushToolCalls();
+		}
 	}
 
 	#accumulateToolCall(tc: any): void {
@@ -98,7 +99,6 @@ export class SseParser {
 			buf = { id: tc.id ?? "", name: "", arguments: "", emitted: false };
 			this.#toolCalls.set(key, buf);
 			if (tc.id && key !== tc.id) {
-				// index-keyed primary, id-keyed shadow so index splits rejoin by id
 				this.#toolCalls.set(tc.id, buf);
 			}
 		}
