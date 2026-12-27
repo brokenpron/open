@@ -31,13 +31,13 @@ const SYSTEM =
 describe("live: real OpenCode gateway, keyless", () => {
 	const opencode = createOpenCodeFree({
 		client: "opencode-free-live-test",
-		clientVersion: "0.1.0",
+		clientVersion: "2.6.4",
 	});
 
 	CONDITIONAL("answers a free-model question with real streaming text (glm)", async () => {
 		const events = [];
 		for await (const event of opencode.conversation("live-glm-1").stream({
-			model: "glm-5.3-flash-free",
+			model: "hy4-flash-free",
 			system: SYSTEM,
 			messages: [{ role: "user", content: "Reply with the single word: LIVE" }],
 			tools: [READ_TOOL],
