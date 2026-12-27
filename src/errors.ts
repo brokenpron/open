@@ -1,30 +1,33 @@
 /**
- * Typed errors + gateway-response classification, extracted from the
- * live-verified behaviour of the OpenCode Console free tier
- * (wire-captured 2026-10-22). Every failure keeps the gateway's verdict
- * visible while adding an actionable hint — no silent swallowing.
+ * Typed errors + gateway-response classification for OpenCode Console.
+ * Updated for late-2026 error shapes (IP abuse blocks, daily free-usage
+ * exhaustion, v2 version requirement, and non-`-free` free IDs like `big-pickle`).
  */
 
 export type OpenCodeErrorCode =
-	/** Your request lacked the client shape the free tier requires. */
+	/** Your request lacked the client/transport shape the free tier requires. */
 	| "free_tier_rejected"
-	/** UA below the 1.18.0 floor (or the gateway raised its floor). */
+	/** OpenCode blocked the caller's IP / network range (common on datacenter IPs). */
+	| "ip_blocked"
+	/** Declared UA version is below the gateway's required floor. */
 	| "upgrade_required"
-	/** No usable credential (only reachable when the host sent one). */
+	/** Invalid or rejected credential. */
 	| "invalid_credential"
-	/** The key was accepted as a credential object but expired upstream. */
+	/** Expired Console API key. */
 	| "expired_credential"
-	/** Transient upstream load; safe to retry (the client already tried). */
+	/** Daily/quota free-tier allowance exhausted (fail fast so 9router falls back). */
+	| "free_usage_exceeded"
+	/** Transient upstream rate limit (safe to retry). */
 	| "rate_limited"
-	/** The local call was malformed (e.g. no `read` tool — no network). */
+	/** Local request validation error (no network call made). */
 	| "invalid_request"
-	/** Anything else; `status` and the plain body are preserved. */
+	/** Anything else; `status` and truncated body are preserved. */
 	| "gateway_error";
 
 export class OpenCodeFreeError extends Error {
 	readonly code: OpenCodeErrorCode;
 	readonly status: number | undefined;
-	/** First 300 chars of the raw gateway body, for support screenshots. */
+	/** First 300 chars of the raw gateway body, for logs and debugging. */
 	readonly detail: string | undefined;
 
 	constructor(code: OpenCodeErrorCode, message: string, status?: number, detail?: string) {
@@ -41,26 +44,51 @@ function shortenDetail(body: string): string {
 	return trimmed.length > 300 ? `${trimmed.slice(0, 300)}…` : trimmed;
 }
 
-/**
- * The gateway forwards the upstream verdict on a supplied credential verbatim:
- * `{"error":{"type":"server_error","message":"Upstream request failed: Invalid
- * credential"}}` (wire-captured 2026-10-22). Distinct from Console-issued
- * auth failures (`api_key_expired`, `AuthError`) — this is the upstream's
- * verdict on the credential value itself.
- */
+/** Map an `OpenCodeErrorCode` to a valid HTTP status code for proxy responses. */
+export function errorCodeToHttpStatus(code: OpenCodeErrorCode, fallbackStatus?: number): number {
+	switch (code) {
+		case "invalid_request":
+			return 400;
+		case "invalid_credential":
+		case "expired_credential":
+			return 401;
+		case "free_tier_rejected":
+		case "ip_blocked":
+			return 403;
+		case "upgrade_required":
+			return 426;
+		case "rate_limited":
+		case "free_usage_exceeded":
+			return 429;
+		case "gateway_error":
+			return fallbackStatus !== undefined && fallbackStatus >= 400 && fallbackStatus <= 599
+				? fallbackStatus
+				: 502;
+	}
+}
+
+/** Matches upstream's verbatim verdict on a stale/invalid credential. */
 export function isOpenCodeStaleCredentialError(text: string): boolean {
 	return /Upstream request failed: Invalid credential/i.test(text);
 }
 
-/** Free ids (the only ids this module targets) end in `-free`. */
-export function isFreeOpenCodeModelId(modelId: string): boolean {
-	return /-free$/.test(modelId);
+/** Free models whose IDs do not end in `-free` (as of Dec 2026). */
+export const DEFAULT_FREE_MODELS_WITHOUT_SUFFIX: ReadonlySet<string> = new Set(["big-pickle"]);
+
+/**
+ * True for models ending in `-free`, known free IDs without `-free` (e.g.
+ * `big-pickle`), or any ID in the provided live catalog set.
+ */
+export function isFreeOpenCodeModelId(modelId: string, extraFreeIds?: ReadonlySet<string>): boolean {
+	if (!modelId) return false;
+	if (/-free$/i.test(modelId)) return true;
+	if (DEFAULT_FREE_MODELS_WITHOUT_SUFFIX.has(modelId)) return true;
+	if (extraFreeIds?.has(modelId)) return true;
+	return false;
 }
 
 /**
  * Classify a non-OK gateway response into a typed, actionable error.
- * Message rules mirror the wire-captured shapes; the raw status and a
- * truncated body are always preserved.
  */
 export function classifyGatewayError(status: number, body: string): OpenCodeFreeError {
 	let parsed: any;
@@ -71,61 +99,89 @@ export function classifyGatewayError(status: number, body: string): OpenCodeFree
 	}
 	const errorType = typeof parsed?.error?.type === "string" ? parsed.error.type : undefined;
 	const errorCode = typeof parsed?.error?.code === "string" ? parsed.error.code : undefined;
+	const detail = shortenDetail(body);
 
+	if (
+		/detected abusive traffic from this IP|Detect Abuse Traffic|free models aren't available from your current network/i.test(
+			body,
+		)
+	) {
+		return new OpenCodeFreeError(
+			"ip_blocked",
+			"OpenCode blocked free-tier access from this IP/network (common on cloud/datacenter hosts like Railway). " +
+				"Use an official OpenCode Console or Go API key (set OPENCODE_API_KEY), or let 9router fall back to another provider.",
+			403,
+			detail,
+		);
+	}
+	if (
+		/Free usage exceeded|Free usage limit reached|used today'?s free messages|daily.*free.*limit/i.test(
+			body,
+		)
+	) {
+		return new OpenCodeFreeError(
+			"free_usage_exceeded",
+			"OpenCode free-tier usage limit reached. Failing fast so 9router can fall back to another provider, " +
+				"or configure OPENCODE_API_KEY (Console / Go).",
+			429,
+			detail,
+		);
+	}
 	if (errorType === "FreeTierError" || /free tier can only be used from within OpenCode/i.test(body)) {
 		return new OpenCodeFreeError(
 			"free_tier_rejected",
 			"OpenCode's gateway rejected this request under its free-tier client checks (403). " +
-				"This module sends the documented client identity (User-Agent + session headers + streaming + a `read` tool), " +
-				"so this is unexpected; retry once, then check for a newer module release. " +
-				"The gateway's free-tier gate is a de-facto contract that OpenCode may change.",
+				"As of late 2026, OpenCode documents free-tier chat models as OpenCode-client-only and also inspects transport/TLS characteristics (Node.js differs from Bun). " +
+				"For reliable API access from Railway / 9router / Hermes, configure OPENCODE_API_KEY (Console or OpenCode Go).",
 			403,
-			shortenDetail(body),
+			detail,
 		);
 	}
 	if (errorType === "UpgradeRequired" || /UpgradeRequired|OpenCode \d[\d.]* or newer required/i.test(body)) {
 		return new OpenCodeFreeError(
 			"upgrade_required",
 			"OpenCode's gateway requires a newer OpenCode-compatible client version " +
-				"(minimum 1.18.0 at the time of this release). If the gateway just raised its floor, " +
-				"set OPENCODE_UA_VERSION to a higher dotted version (e.g. 1.19.0) until the module updates.",
+				"(default floor 2.6.4). Set OPENCODE_UA_VERSION to a higher dotted semver (e.g. 2.7.0) until this package updates.",
 			status || 426,
-			shortenDetail(body),
+			detail,
 		);
 	}
 	if (errorCode === "api_key_expired" || /API key has expired/i.test(body)) {
 		return new OpenCodeFreeError(
 			"expired_credential",
-			"The OpenCode API key you supplied has expired. Free models do not need a key — omit the credential.",
+			"The OpenCode API key you supplied has expired. Renew OPENCODE_API_KEY or omit it for keyless mode.",
 			status || 401,
-			shortenDetail(body),
+			detail,
 		);
 	}
 	if (isOpenCodeStaleCredentialError(body)) {
 		return new OpenCodeFreeError(
 			"invalid_credential",
-			"The supplied credential was rejected upstream. Free models do not need a key — omit the credential.",
+			"The supplied credential was rejected upstream. Verify OPENCODE_API_KEY or omit it for keyless free-tier mode.",
 			status || 401,
-			shortenDetail(body),
+			detail,
 		);
 	}
 	if (status === 429 || /rate.?limit|slow down/i.test(body)) {
 		return new OpenCodeFreeError(
 			"rate_limited",
-			`OpenCode rate limit hit (429). ${shortenDetail(body)}`,
+			`OpenCode rate limit hit (429). ${detail}`,
 			429,
+			detail,
 		);
 	}
 	if (status === 401) {
 		return new OpenCodeFreeError(
 			"invalid_credential",
-			`OpenCode authentication failed (401): ${shortenDetail(body)}`,
+			`OpenCode authentication failed (401): ${detail}`,
 			401,
+			detail,
 		);
 	}
 	return new OpenCodeFreeError(
 		"gateway_error",
-		`OpenCode gateway error (${status}): ${shortenDetail(body)}`,
+		`OpenCode gateway error (${status}): ${detail}`,
 		status,
+		detail,
 	);
 }
